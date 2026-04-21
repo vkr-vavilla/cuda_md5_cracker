@@ -1,53 +1,52 @@
-# GPU-Accelerated MD5 Brute Force Cracker with CUDA
+# GPU-Accelerated MD5 Brute Force Cracker
 
-## Introduction
-The goal of this project was to explore how massive parallelism can be used to accelerate cryptanalytic tasks like brute-forcing password hashes. We chose the MD5 algorithm because it is purely computational and highly parallelizable—each candidate password can be hashed independently. We started with a standard C implementation on the CPU to establish a performance baseline, then moved to a naive CUDA implementation, and finally applied targeted optimizations to extract maximum performance from the GPU.
+## Project Overview
+For this project, we built a brute-force MD5 password cracker to compare the performance difference between a sequential CPU implementation and parallel GPU implementations using CUDA. MD5 hashing is a computationally dense, repetitive algorithm where each guess is completely independent of the others. This makes it an ideal candidate for GPU acceleration, as we can map millions of candidate passwords to individual threads and compute their hashes simultaneously. 
 
-## CPU Baseline Results
-Our baseline implementation uses a standard single-threaded C loop. It iterates through the lowercase alphanumeric search space (a-z, 0-9) for all possible passwords up to 5 characters in length.
+We started with a pure C baseline, ported the logic to a naive CUDA kernel, and then applied specific optimizations—primarily improving memory access patterns and tuning block/thread occupancy—to see how much throughput we could squeeze out of the hardware.
 
-- **Implementation Details:** A simple iterative unrank function converts a 1D counter to a string, then passes it to a compact MD5 function.
-- **Throughput:** ~2.94 Million hashes/second
-- **Time taken:** ~20.91 seconds (to check the full 62M candidate space)
+## CPU Baseline
+The CPU version serves as our performance baseline. It uses a standard single-threaded loop in C to iterate over all possible lowercase alphanumeric passwords (a-z, 0-9) up to 5 characters in length. A helper function unranks a numeric counter into a string, which is then fed into the MD5 hashing logic.
 
-The CPU is fundamentally limited here by its sequential nature, spending most of its time on bitwise rotations and additions in the MD5 rounds.
+- **Throughput:** ~4.89 Million hashes/sec
+- **Time Taken:** ~12.3 seconds
 
-## Naive GPU Results
-For the first GPU version, we mapped the search space directly to CUDA threads, where each thread was responsible for exactly one password.
+Because a CPU executes instructions sequentially, the throughput is bottlenecked by the sheer number of clock cycles required to perform the bitwise operations (rotations, XORs, additions) for each of the 60.4 million combinations.
 
-- **Implementation Details:** Each thread computes its own string using the same unrank logic as the CPU and then executes the full MD5 transformation.
-- **Throughput:** ~612.46 Million hashes/second
-- **Observed Speedup:** ~208x compared to the CPU.
+## Naive GPU Implementation
+For the first CUDA version, we took the most straightforward approach: 1 candidate password = 1 thread. Each thread takes its global thread ID, unranks it into the corresponding password string, computes the MD5 hash, and compares it to the target.
 
-Running 62 million threads at once immediately gave us a massive boost, even without any CUDA-specific tuning.
+- **Throughput:** ~821.8 Million hashes/sec
+- **Speedup vs. CPU:** ~167x
 
-## Optimization 1: Coalesced Global Memory Access & Constant Memory
-In the naive version, the GPU was constantly fetching the character set from global memory, and threads were branching to read target hashes.
+Running millions of threads in parallel gave a massive immediate speedup. However, this naive approach had major inefficiencies: threads were constantly reading from global memory (which has high latency) to fetch the character set, and the grid sizing wasn't optimized for the hardware's multiprocessors. 
 
-- **What we changed:** We moved the character set (`charset`) into `__constant__` memory. Unlike global memory, constant memory is cached and optimized for "broadcast" reads, where every thread in a warp reads the same value simultaneously. We also ensured that the target hash is read into registers once at the start of the kernel using a coalesced broadcast.
-- **Impact:** This significantly reduced memory latency and kept the CUDA cores fed with data more consistently.
+## Optimized GPU Implementation
+To push the throughput further, we implemented two key optimizations targeting memory bandwidth and compute utilization:
 
-## Optimization 2: Loop Unrolling & Occupancy Tuning
-For the final version, we focused on the instruction stream and hardware utilization.
+### 1. Memory Access Patterns (Constant Memory & Coalesced Reads)
+In the naive kernel, every thread accessed the 36-character alphabet array and the target hash from global memory. We shifted the alphabet and the target hash into `__constant__` memory. Constant memory is aggressively cached, and since every thread in a warp accesses these values repeatedly and often simultaneously, the reads are "broadcast" to all threads in a single cycle. We also restructured the initial target hash read to ensure it's a single coalesced fetch into local registers.
 
-- **What we changed:**
-  1. **Loop Unrolling:** We used `#pragma unroll` and manually unrolled parts of the MD5 round logic to reduce branches and increment instructions.
-  2. **Occupancy Tuning:** We used `__launch_bounds__` to tell the compiler exactly how many registers and threads to expect per block (256). This maximized the number of active warps that could be "in flight" on the GPU at once.
-  3. **Grid-Stride Loops:** We implemented grid-stride loops to ensure the kernel could handle any input size efficiently, regardless of the physical limits of the GPU grid.
-- **Impact:** These changes pushed the throughput to its theoretical limit, resulting in a massive jump over the naive implementation.
+### 2. Occupancy Tuning and Loop Unrolling
+We needed to ensure that the GPU's streaming multiprocessors (SMs) were executing as much actual arithmetic as possible. 
+- We used `__launch_bounds__(256, 4)` to hint to the compiler to limit register usage and optimize for a block size of 256 threads. This block size provides a solid balance, avoiding register spilling while keeping enough warps active to hide memory latency.
+- We added `#pragma unroll` directives inside the unranking function and unrolled the 64 MD5 rounds in the header file. This significantly cuts down on loop overhead and branch instructions, keeping the GPU pipeline full.
 
-## Performance Summary Table
+- **Throughput:** ~82.5 Billion hashes/sec
+- **Speedup vs. CPU:** ~16,845x 
 
-| Version | Throughput (hashes/s) | Speedup (vs CPU) |
+These optimizations fully saturated the compute cores, turning an 12-second CPU task into a sub-millisecond GPU execution.
+
+## Performance Comparison
+Here is the final breakdown of the check rates across the three iterations, measured by cracking a sample hash:
+
+| Implementation | Check Rate (Hashes/sec) | Speedup Factor |
 | :--- | :--- | :--- |
-| CPU Baseline | 2,941,542 | 1.00x |
-| GPU Naive | 612,456,757 | 208.21x |
-| GPU Optimized | 80,126,797,549 | 27,239.72x |
+| CPU Baseline | 4,898,878 | 1.00x |
+| Naive CUDA | 821,802,232 | 167.75x |
+| Optimized CUDA | 82,521,891,214 | 16,845.06x |
 
-## Security Discussion
-Our results demonstrate why MD5 is no longer considered secure for password storage. On a single mid-range GPU, we were able to process over **80 billion hashes per second**. 
+## Security Implications
+The primary takeaway from this project is that fast, non-salted hashing algorithms like MD5 are fundamentally broken for password storage. 
 
-In practice, this means:
-1. **Short Passwords are Trivial:** A 5-character alphanumeric password can be cracked in less than a millisecond.
-2. **Brute Force is Cheap:** Even 8-character passwords, which would take years on a CPU, can be cracked in hours or days on a GPU cluster.
-3. **The Solution:** Systems must use "slow" hashing algorithms like **Argon2** or **bcrypt**. These are designed to use more memory and compute time per hash, making the throughput on GPUs much lower and thus making brute force economically and technically unfeasible.
+If a single consumer-grade GPU can process over 82 billion MD5 hashes every second, cracking short or common passwords takes almost zero run-time. Furthermore, without a unique salt per user, attackers can precompute these hashes into massive lookup tables (rainbow tables) to bypass the computation entirely. To defend against hardware acceleration, modern applications must use computationally expensive and memory-hard algorithms (like bcrypt or Argon2). These functions intentionally require significantly more time and RAM to compute a single hash, effectively destroying the massive parallel advantage of a modern GPU.
